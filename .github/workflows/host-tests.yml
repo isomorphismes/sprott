@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   sprott-system:
     runs-on: ubuntu-24.04
@@ -17,6 +21,16 @@ jobs:
         id: ick
       - name: Compile and execute the numerical core with ICK
         run: make test ICK="${{ steps.ick.outputs.compiler }}" ICK_LINK_FLAGS="${{ steps.ick.outputs.link_flags }}"
+      - name: Replay the renderer before and after EGL context loss
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          ICK: ${{ steps.ick.outputs.compiler }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+          "$ICK" -fno-link-libatomic -std=c11 -Wall -Wextra -Werror -O2 -Isrc -Iandroid/native tests/surface_recreation.c android/native/sprott_renderer.c src/sprott_system.c -lEGL -lGLESv2 -lm -o "$RUNNER_TEMP/trace"
+          "$RUNNER_TEMP/trace"
       - name: Check out pinned owned-source guard
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -37,7 +51,7 @@ jobs:
 
 
   android-native-ick:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -52,9 +66,19 @@ jobs:
         with:
           packages: platform-tools
       - name: Install the pinned Android NDK
-        run: sdkmanager "ndk;29.0.14206865"
+        run: sdkmanager "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check shared copies and acquire canonical Grease
+        id: charcoal
+        uses: isomorphisms/ai-ci/.github/actions/charcoal-vendor@4af22ecd368f3af81594a49f8231b4ba0822e018
+        with:
+          header: android/native/charcoal.h
+          resources: android/res
       - name: Build and qualify ICK for Android
-        uses: isomorphisms/ai-ci/ick-android@903b2cb27ea572c9c6cb2ffa9f39e0fbf06ec9f8
+        uses: isomorphisms/ai-ci/ick-android@f6d825d15cd3c0c34ae1b43240a463ff5d343090
         id: ick
         with:
           abi: ${{ matrix.abi }}
@@ -66,3 +90,24 @@ jobs:
           ANDROID_API: '21'
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
         run: bash android/build-native.sh
+      - name: Compile and link the actual window resource table
+        env:
+          GREASE: ${{ steps.charcoal.outputs.grease }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -eu
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          package="$RUNNER_TEMP/sprott-window-$ABI.apk"
+          "$GREASE" android/link-resources.grease "$aapt" "$jar" "$GITHUB_WORKSPACE" "$package"
+          mkdir -p "$RUNNER_TEMP/lib/$ABI"
+          cp build/android/libsprott.so "$RUNNER_TEMP/lib/$ABI/"
+          (cd "$RUNNER_TEMP" && zip -q "$package" "lib/$ABI/libsprott.so")
+          unzip -p "$package" "lib/$ABI/libsprott.so" | cmp - build/android/libsprott.so
+          sha256sum build/android/libsprott.so "$package"
+          mkdir -p "$RUNNER_TEMP/control/android"
+          cp -r android/res android/AndroidManifest.xml "$RUNNER_TEMP/control/android/"
+          rm "$RUNNER_TEMP/control/android/res/values-v31/charcoal.xml"
+          if "$GREASE" android/link-resources.grease "$aapt" "$jar" "$RUNNER_TEMP/control" "$RUNNER_TEMP/control.apk"; then exit 1; fi
+          test -s "$RUNNER_TEMP/control.apk.resources.txt"
+          if grep -F 'style/Theme.Charcoal.Window31' "$RUNNER_TEMP/control.apk.resources.txt"; then exit 1; fi
