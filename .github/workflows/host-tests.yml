@@ -21,6 +21,16 @@ jobs:
         id: ick
       - name: Compile and execute the numerical core with ICK
         run: make test ICK="${{ steps.ick.outputs.compiler }}" ICK_LINK_FLAGS="${{ steps.ick.outputs.link_flags }}"
+      - name: Replay the renderer before and after EGL context loss
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          ICK: ${{ steps.ick.outputs.compiler }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+          "$ICK" -fno-link-libatomic -std=c11 -Wall -Wextra -Werror -O2 -Isrc -Iandroid/native tests/surface_recreation.c android/native/sprott_renderer.c src/sprott_system.c -lEGL -lGLESv2 -lm -o "$RUNNER_TEMP/trace"
+          "$RUNNER_TEMP/trace"
       - name: Check out pinned owned-source guard
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -62,7 +72,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Check shared copies and acquire canonical Grease
-        uses: isomorphisms/ai-ci/.github/actions/charcoal-vendor@ff34c4100bc7063aab245f8088b4abee77df3e3a
+        id: charcoal
+        uses: isomorphisms/ai-ci/.github/actions/charcoal-vendor@4af22ecd368f3af81594a49f8231b4ba0822e018
         with:
           header: android/native/charcoal.h
           resources: android/res
@@ -81,5 +92,22 @@ jobs:
         run: bash android/build-native.sh
       - name: Compile and link the actual window resource table
         env:
-          ASAN_OPTIONS: detect_leaks=0
-        run: 'grease/bin/grease android/link-resources.grease "$ANDROID_HOME/build-tools/36.0.0/aapt2" "$ANDROID_HOME/platforms/android-36/android.jar" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/sprott-window-${{ matrix.abi }}.apk"'
+          GREASE: ${{ steps.charcoal.outputs.grease }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -eu
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          package="$RUNNER_TEMP/sprott-window-$ABI.apk"
+          "$GREASE" android/link-resources.grease "$aapt" "$jar" "$GITHUB_WORKSPACE" "$package"
+          mkdir -p "$RUNNER_TEMP/lib/$ABI"
+          cp build/android/libsprott.so "$RUNNER_TEMP/lib/$ABI/"
+          (cd "$RUNNER_TEMP" && zip -q "$package" "lib/$ABI/libsprott.so")
+          unzip -p "$package" "lib/$ABI/libsprott.so" | cmp - build/android/libsprott.so
+          sha256sum build/android/libsprott.so "$package"
+          mkdir -p "$RUNNER_TEMP/control/android"
+          cp -r android/res android/AndroidManifest.xml "$RUNNER_TEMP/control/android/"
+          rm "$RUNNER_TEMP/control/android/res/values-v31/charcoal.xml"
+          if "$GREASE" android/link-resources.grease "$aapt" "$jar" "$RUNNER_TEMP/control" "$RUNNER_TEMP/control.apk"; then exit 1; fi
+          test -s "$RUNNER_TEMP/control.apk.resources.txt"
+          if grep -F 'style/Theme.Charcoal.Window31' "$RUNNER_TEMP/control.apk.resources.txt"; then exit 1; fi

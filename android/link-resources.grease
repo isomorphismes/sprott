@@ -14,3 +14,8 @@ test ! -e "$output"
 "$aapt" link -I "$jar" --manifest "$root/android/AndroidManifest.xml" \
   --min-sdk-version 21 --target-sdk-version 36 \
   -o "$output" "$output.resources.zip"
+
+"$aapt" dump resources "$output" > "$output.resources.txt"
+for style in Theme.SprottCharcoal Theme.Charcoal.Window21 Theme.Charcoal.Window23 Theme.Charcoal.Window27 Theme.Charcoal.Window29 Theme.Charcoal.Window31 {
+  grep -F "style/$style" "$output.resources.txt" > /dev/null
+}
